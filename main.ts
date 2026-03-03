@@ -22,6 +22,9 @@ const SELECTED_TRANSLATION_OPTION = "<Selected reading translation, {0}>"
 const SELECTED_TRANSLATION_OPTION_KEY = "default"
 enum BookNameStyle { Display, Abbreviated, Full }
 
+const BOLLS_LIFE_BASE = "https://bolls.life";
+const RKEPLIN_BASE = "https://bible-go-api.rkeplin.com/v1";
+
 // Remember to rename these classes and interfaces!
 
 class Version {
@@ -82,6 +85,7 @@ class MyBibleSettings {
 	_built_translation: string;
 	_last_opened_version: Version|undefined
 	_plugin:MyBible
+	_validation_id: number = 0
 
 	constructor() {}
 
@@ -91,6 +95,8 @@ class MyBibleSettings {
 		if (val === SELECTED_TRANSLATION_OPTION_KEY) {
 			return;
 		}
+		// Guard against rapid successive calls — only the latest wins
+		const my_id = ++this._validation_id;
 		// Validate in background with timeout — don't block
 		(async () => {
 			try {
@@ -98,6 +104,7 @@ class MyBibleSettings {
 					this._plugin.bible_api.get_translations(),
 					new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), 5000))
 				]);
+				if (my_id !== this._validation_id) return; // Superseded by newer call
 				if (!(val in (translations as any))) {
 					this.translation = await this._plugin.bible_api.get_default_translation();
 				}
@@ -1696,7 +1703,7 @@ class BollsLifeBibleAPI extends BibleAPI {
 		// Fetch chapter from the web
 		try {
 			let verse_data_list = JSON.parse(await httpGet(
-				"https://bolls.life/get-chapter/{0}/{1}/{2}/"
+				BOLLS_LIFE_BASE + "/get-chapter/{0}/{1}/{2}/"
 					.format(translation, String(book_id), String(chapter))
 			));
 
@@ -1715,7 +1722,7 @@ class BollsLifeBibleAPI extends BibleAPI {
 			console.log("MyBible: bolls.life unreachable, falling back to rkeplin API (ESV)");
 			try {
 				let fallback_data = JSON.parse(await httpGet(
-					"https://bible-go-api.rkeplin.com/v1/books/" + String(book_id)
+					RKEPLIN_BASE + "/books/" + String(book_id)
 					+ "/chapters/" + String(chapter) + "?translation=esv"
 				));
 				let texts: Record<number, string> = {};
@@ -1733,7 +1740,7 @@ class BollsLifeBibleAPI extends BibleAPI {
 	async _get_translation(translation: string): Promise<TranslationData> {
 		let verses = JSON.parse(
 			await httpGet(
-				"https://bolls.life/static/translations/{0}.json".format(translation)
+				BOLLS_LIFE_BASE + "/static/translations/{0}.json".format(translation)
 			)
 		);
 
@@ -1800,7 +1807,7 @@ class BollsLifeBibleAPI extends BibleAPI {
 		if (Object.keys(this.translations).length === 0) {
 			try {
 				let list = JSON.parse(await httpGet(
-					"https://bolls.life/static/bolls/app/views/languages.json"
+					BOLLS_LIFE_BASE + "/static/bolls/app/views/languages.json"
 				));
 				for (let language of list) {
 					for (let item of language["translations"]) {
@@ -1828,7 +1835,7 @@ class BollsLifeBibleAPI extends BibleAPI {
 
 	async _get_verse_count(translation:string): Promise<VerseCounts> {
 		let json = JSON.parse(await httpGet(
-			"https://bolls.life/get-verse-counts/{0}/".format(translation)
+			BOLLS_LIFE_BASE + "/get-verse-counts/{0}/".format(translation)
 		));
 		let counts = new VerseCounts();
 		counts.books = json;
@@ -1852,30 +1859,23 @@ class BollsLifeBibleAPI extends BibleAPI {
 	}
 
 	async generate_translation_map(translation: string) {
+		let entries: Array<{bookid: number, name: string, chapters: number}>;
 		try {
-			let map: Array<Record<string, any>> = await requestUrl(
-				"https://bolls.life/get-books/{0}/".format(translation)
+			entries = await requestUrl(
+				BOLLS_LIFE_BASE + "/get-books/{0}/".format(translation)
 			).json;
-			let book_data: Record<BookId, BookData> = [];
-			for (let item of map) {
-				let chapter_list = [...Array(item["chapters"]).keys()].map((x: number) => x + 1);
-				book_data[item["bookid"]] = new BookData(
-					item["bookid"],
-					item["name"],
-					chapter_list,
-				);
-			}
-			this.translation_maps[translation] = book_data;
 		} catch (e) {
 			console.log("MyBible: bolls.life book list unreachable, using offline book data");
-			let book_data: Record<BookId, BookData> = [];
-			for (const [bid, info] of Object.entries(OFFLINE_BOOK_DATA)) {
-				let id = Number(bid);
-				let chapter_list = [...Array(info.chapters).keys()].map((x: number) => x + 1);
-				book_data[id] = new BookData(id, info.name, chapter_list);
-			}
-			this.translation_maps[translation] = book_data;
+			entries = Object.entries(OFFLINE_BOOK_DATA)
+				.filter(([_, info]) => info.chapters > 0)
+				.map(([id, info]) => ({bookid: Number(id), name: info.name, chapters: info.chapters}));
 		}
+		let book_data: Record<BookId, BookData> = [];
+		for (let item of entries) {
+			let chapter_list = [...Array(item.chapters).keys()].map((x: number) => x + 1);
+			book_data[item.bookid] = new BookData(item.bookid, item.name, chapter_list);
+		}
+		this.translation_maps[translation] = book_data;
 	}
 
 	async id_to_book(translation: string, book_id: number): Promise<string> {
@@ -3213,93 +3213,6 @@ export const DEFAULT_NAME_MAP: Record<string, BookId> = {
 	"Azariah": 88, // TODO: Fill in this jump in number
 }
 
-export const BOOK_ID_TO_NAME: Record<BookId, string> = {
-	1: "Genesis",
-	2: "Exodus",
-	3: "Leviticus",
-	4: "Numbers",
-	5: "Deuteronomy",
-	6: "Joshua",
-	7: "Judges",
-	8: "Ruth",
-	9: "1 Samuel",
-	10: "2 Samuel",
-	11: "1 Kings",
-	12: "2 Kings",
-	13: "1 Chronicles",
-	14: "2 Chronicles",
-	15: "Ezra",
-	16: "Nehemiah",
-	17: "Esther",
-	18: "Job",
-	19: "Psalms",
-	20: "Proverbs",
-	21: "Ecclesiastes",
-	22: "Song of Solomon",
-	23: "Isaiah",
-	24: "Jeremiah",
-	25: "Lamentations",
-	26: "Ezekiel",
-	27: "Daniel",
-	28: "Hosea",
-	29: "Joel",
-	30: "Amos",
-	31: "Obadiah",
-	32: "Jonah",
-	33: "Micah",
-	34: "Nahum",
-	35: "Habakkuk",
-	36: "Zephaniah",
-	37: "Haggai",
-	38: "Zechariah",
-	39: "Malachi",
-	40: "Matthew",
-	41: "Mark",
-	42: "Luke",
-	43: "John",
-	44: "Acts",
-	45: "Romans",
-	46: "1 Corinthians",
-	47: "2 Corinthians",
-	48: "Galatians",
-	49: "Ephesians",
-	50: "Philippians",
-	51: "Colossians",
-	52: "1 Thessalonians",
-	53: "2 Thessalonians",
-	54: "1 Timothy",
-	55: "2 Timothy",
-	56: "Titus",
-	57: "Philemon",
-	58: "Hebrews",
-	59: "James",
-	60: "1 Peter",
-	61: "2 Peter",
-	62: "1 John",
-	63: "2 John",
-	64: "3 John",
-	65: "Jude",
-	66: "Revelation",
-	67: "1 Esdras",
-	68: "Tobit",
-	69: "Judith",
-	70: "Wisdom",
-	71: "Sirach",
-	72: "Epistle of Jeremiah",
-	73: "Baruch",
-	74: "1 Maccabees",
-	75: "2 Maccabees",
-	76: "3 Maccabees",
-	77: "2 Esdras",
-	78: "Susanna",
-	79: "Bel and Dragon",
-	80: "4 Maccabees",
-	81: "Greek Additions to Esther",
-	82: "3 Holy Children's Song",
-	83: "Prayer of Manasseh",
-	88: "Azariah", // TODO: Fill in this jump in number
-}
-
 export const OFFLINE_BOOK_DATA: Record<number, {name: string, chapters: number}> = {
 	1: {name: "Genesis", chapters: 50},
 	2: {name: "Exodus", chapters: 40},
@@ -3367,7 +3280,31 @@ export const OFFLINE_BOOK_DATA: Record<number, {name: string, chapters: number}>
 	64: {name: "3 John", chapters: 1},
 	65: {name: "Jude", chapters: 1},
 	66: {name: "Revelation", chapters: 22},
+	// Apocryphal books (no chapter counts — name-only for lookup)
+	67: {name: "1 Esdras", chapters: 0},
+	68: {name: "Tobit", chapters: 0},
+	69: {name: "Judith", chapters: 0},
+	70: {name: "Wisdom", chapters: 0},
+	71: {name: "Sirach", chapters: 0},
+	72: {name: "Epistle of Jeremiah", chapters: 0},
+	73: {name: "Baruch", chapters: 0},
+	74: {name: "1 Maccabees", chapters: 0},
+	75: {name: "2 Maccabees", chapters: 0},
+	76: {name: "3 Maccabees", chapters: 0},
+	77: {name: "2 Esdras", chapters: 0},
+	78: {name: "Susanna", chapters: 0},
+	79: {name: "Bel and Dragon", chapters: 0},
+	80: {name: "4 Maccabees", chapters: 0},
+	81: {name: "Greek Additions to Esther", chapters: 0},
+	82: {name: "3 Holy Children's Song", chapters: 0},
+	83: {name: "Prayer of Manasseh", chapters: 0},
+	88: {name: "Azariah", chapters: 0}, // TODO: Fill in this jump in number
 };
+
+// Derived from OFFLINE_BOOK_DATA — single source of truth
+export const BOOK_ID_TO_NAME: Record<BookId, string> = Object.fromEntries(
+	Object.entries(OFFLINE_BOOK_DATA).map(([id, data]) => [Number(id), data.name])
+) as Record<BookId, string>;
 
 /// Maps book IDs to their hebraic ordering.
 /// Absent books retain the order according to their IDs.

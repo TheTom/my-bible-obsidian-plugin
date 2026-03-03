@@ -1,58 +1,78 @@
-# My Bible
-Your own customizable markdown bible for your personal vault!
+# My Bible — Offline Fork
 
-![](https://github.com/GsLogiMaker/my-bible-obsidian-plugin/blob/444be699b5a81baddc5453856fc5da9fdadfce02/example.gif)
+This is a fork of [GsLogiMaker/my-bible-obsidian-plugin](https://github.com/GsLogiMaker/my-bible-obsidian-plugin), modified to work fully offline.
 
-- Read the Bible from within your Obsidian vault!
-- Automatically setup a folder structure for your Bible, which populates with verses as you read it!
-- Customize the whole layout to your liking! Folders, names, verses, links, all at your disposal!
-- Access different Bible translations from the server, or download them to your local device!
-- Link to any verse from your notes! Ex: `[[Genesis 1#1]]`
-- Switch to any translation you like without duplicate Bibles or breaking links!
-- See how the Bible connects to your thoughts in the Graph View!
+## Why this fork exists
 
-Something missing, or needs improvement? [Submit your own ideas here!](https://github.com/GsLogiMaker/my-bible-obsidian-plugin/issues/new)
+The original plugin depends on [bolls.life](https://bolls.life/api/) for Bible text, translation lists, and book metadata. As of early 2026, that API went down — returning `ERR_CONNECTION_REFUSED` on every request. This broke the plugin completely: verses wouldn't render, the plugin would hang on startup, and a mutex deadlock in `SyncCache` caused cascading failures when the API was unreachable.
 
-### Inspiration
-I was inspired by Obsidian user [Joschua's](https://joschua.io/) idea of [linking all our notes with scripture](https://notes.joschua.io/60+Outputs/62+Projects/Bible+Study+Kit/Connecting+makes+you+engage+Scripture). He did this by including a copy of the Bible in his vault, with every chapter as one note and each verse as a header within it. I followed his instructions for doing this, and got the Bible in my own vault too, and it's great having the Bible to link to in my vault. I get to see visually how the Bible connects to my studies, my dreams, and more! However, the process was technical, and I don't think I could convince any non-programmer to do this for their own vault. I wanted to change that, so I made My Bible to streamline the process to just a few simple steps, without ever leaving Obsidian.
+Rather than wait for the API to come back, this fork removes all network dependencies and makes the plugin operate entirely from local files.
 
-### How it works
-![](https://github.com/GsLogiMaker/my-bible-obsidian-plugin/blob/master/example_gen_01.png?raw=true)
+## What changed
 
-My Bible sets up a folder structure and populates it with one note per chapter. The chapters don't contain the text of the Bible; the text is inserted as you read it, allowing you to have any translation you want, represented by the same file/chapter/note. Because of this, you can easily and quickly switch translations without affecting the links to your Bible!
+### Offline operation
+- **Removed all bolls.life API calls** — zero network requests during normal use
+- **Removed `httpGet()` and `requestUrl` import** — no HTTP client code remains
+- **Renamed `BollsLifeBibleAPI` to `OfflineBibleAPI`** — it's not that anymore
+- **`_get_translation()` reads from local `.chapters/` files** instead of fetching from bolls.life
+- **`_get_translations()` returns hardcoded ESV** — no translation list fetch needed
+- **`generate_translation_map()` uses `OFFLINE_BOOK_DATA`** — book/chapter metadata is built-in
+- **`set_translation()` sets immediately** — no background network validation
 
-### Notice
-This plugin makes requests to [https://bolls.life/api/](https://bolls.life/api/) to download text and meta-data regarding translations, books, and chapters of the Bible. The plugin does not, itself, contain translations.
+### Bug fixes
+- **Fixed `SyncCache.sync()` mutex deadlock** — if the API body threw an error, `mutex.cancel()` and `mutex.release()` were never called (they were inside `.then()`), hanging all subsequent callers forever. Wrapped in `try/finally`.
+- **Fixed `set_translation()` blocking startup** — original awaited network validation before the plugin could load
 
-### Getting started
-1. Download the plugin from the *Community Plugins* list in the Obsidian settings.
-2. Activate *My Bible* in the *Community Plugins* tab in *Settings*.
-3. Press `ctrl+p` to open the command list, then search for and select the command `Build Bible`.
-4. Configure build settings to your liking, then press `Build`.
-5. Wait while your Bible is built, then start linking your notes to it!
+### Code simplification
+- **`random_verses.ts`: 32,963 lines → 3 lines** — replaced hardcoded TypeScript array with a JSON import from `random_verses.json`. esbuild inlines it at build time.
+- **Removed `random_verses_source.json` (10MB)** — raw topical source data not needed at runtime
+- **Merged `BOOK_ID_TO_NAME` and `OFFLINE_BOOK_DATA`** — were two separate constants with duplicate book name data. Now `OFFLINE_BOOK_DATA` is the single source of truth and `BOOK_ID_TO_NAME` is derived from it.
+- **Extracted API base URLs as constants** — centralized instead of scattered as raw strings (only `BOLLS_LIFE_BASE` remained briefly before full removal)
+- **Deduplicated `generate_translation_map()`** — try/catch blocks had identical BookData construction logic; refactored to share one loop
 
-### Commands
-* `Build Bible` - Builds the file structure for the Bible within your vault.
-* `Change translation` - Opens a search menu for choosing a new translation for dynamic verses to display.
-* `Download translation` - Opens a search menu of translations you can download. Downloaded translations are used only by dynamic verses for access to the Bible while offline.
-* `Clear local files` - Removes all local bible files, including downloaded translations.
+## Setup
 
-### Community
-Commune with other note-takers of the faith at the My Bible Discord server.
+### 1. Download the Bible text
 
-<a href="https://discord.gg/TkvdwWQ7uB">
-    <img src="https://discord.com/api/guilds/1236015377373331478/widget.png?style=banner2" alt="Discord Banner 2"/>
-</a>
+Use the included `download_bible.py` script to fetch all 1,189 chapters (ESV) from the [rkeplin Bible API](https://bible-go-api.rkeplin.com):
 
-### Troubleshooting
-If you have issues with the plugin [please report them here](https://github.com/GsLogiMaker/my-bible-obsidian-plugin/issues/new).
+```bash
+python3 download_bible.py
+```
 
-### Adding translations
-I do not directly control which translations are available, because My Bible relies on the Bolls Life API for its translations. However, you can reach the maintainer of Bolls Life [here](https://bolls.life/api/#contact_me).
+This creates `.chapters/` files in the format `ESV {book_id} {chapter}.txt`, one verse per line.
 
-### Support
-If you want to support my work, buy me a coffee! If you want to follow development of My Bible, follow me on [X/Twitter](https://twitter.com/GsLogiMaker).
+### 2. Copy files to your vault
 
-<a href="https://www.buymeacoffee.com/gslogimake0" target="_blank"><img src="https://www.buymeacoffee.com/assets/img/custom_images/orange_img.png" alt="Buy Me A Coffee" style="height: 41px !important;width: 174px !important;box-shadow: 0px 3px 2px 0px rgba(190, 190, 190, 0.5) !important;-webkit-box-shadow: 0px 3px 2px 0px rgba(190, 190, 190, 0.5) !important;" ></a>
+Copy the `.chapters/` directory to your plugin folder:
 
-Enjoy My Bible! God bless!
+```
+<vault>/.obsidian/plugins/gslogimaker-my-bible/.chapters/
+```
+
+### 3. Build the plugin
+
+```bash
+npm install
+npm run build
+```
+
+Copy `main.js` to your plugin directory alongside `manifest.json` and `styles.css`.
+
+### 4. Set translation to ESV
+
+In Obsidian settings → My Bible, set the translation to `ESV`.
+
+## Currently supported translations
+
+- **ESV** (English Standard Version) — the only translation with offline chapter files via rkeplin API
+
+The original plugin supported 30+ translations via bolls.life. This fork trades breadth for reliability: one translation that always works, no network required.
+
+## Original plugin
+
+All credit for the original plugin goes to [GsLogiMaker](https://github.com/GsLogiMaker). Check out the [original repo](https://github.com/GsLogiMaker/my-bible-obsidian-plugin) and the [My Bible Discord](https://discord.gg/TkvdwWQ7uB).
+
+If you want to support the original author:
+
+<a href="https://www.buymeacoffee.com/gslogimake0" target="_blank"><img src="https://www.buymeacoffee.com/assets/img/custom_images/orange_img.png" alt="Buy Me A Coffee" style="height: 41px !important;width: 174px !important;" ></a>

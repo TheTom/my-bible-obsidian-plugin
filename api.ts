@@ -374,9 +374,14 @@ export module mb {
 		let translation = ref.translation
 			?? getPlugin().settings.reading_translation
 
-		let bookName = (
-			await getPlugin().bible_api.get_book_data(translation, ref.book)
-		).name
+		let bookName: string;
+		try {
+			bookName = (
+				await getPlugin().bible_api.get_book_data(translation, ref.book)
+			).name;
+		} catch (e) {
+			bookName = BOOK_ID_TO_NAME[ref.book] || ("Book " + ref.book);
+		}
 	
 		let text = "";
 		if (bookName.length === 0) {

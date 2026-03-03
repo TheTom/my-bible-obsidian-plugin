@@ -86,18 +86,25 @@ class MyBibleSettings {
 	constructor() {}
 
 	async set_translation(val: string) {
+		// Set translation immediately to avoid blocking plugin load
+		this.translation = val;
 		if (val === SELECTED_TRANSLATION_OPTION_KEY) {
-			this.translation = val
-			return
+			return;
 		}
-
-		let has_translation = false;
-		let translations = (await this._plugin.bible_api.get_translations());
-		if (!(val in translations)) {
-			this.translation = await this._plugin.bible_api.get_default_translation();
-		} else {
-			this.translation = val;
-		}
+		// Validate in background with timeout — don't block
+		(async () => {
+			try {
+				let translations = await Promise.race([
+					this._plugin.bible_api.get_translations(),
+					new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), 5000))
+				]);
+				if (!(val in (translations as any))) {
+					this.translation = await this._plugin.bible_api.get_default_translation();
+				}
+			} catch (e) {
+				console.log("MyBible: Translation validation skipped (offline or timeout)");
+			}
+		})();
 	}
 
 	async setLastOpenedVersion(version:Version) {
@@ -1204,42 +1211,34 @@ type ChapterData = Record<number, string>;
 class SyncCache {
 	syncs:Record<string, SyncCacheItem> = {}
 
-	async sync(key:string, body:() => any): Promise<any> {
+	async sync(key: string, body: () => Promise<any>): Promise<any> {
 		if (!(key in this.syncs)) {
-			this.syncs[key] = new SyncCacheItem()
+			this.syncs[key] = new SyncCacheItem();
 		}
-		let sync_item = this.syncs[key]
-
-		sync_item.ref_count += 1
-
-
+		let sync_item = this.syncs[key];
+		sync_item.ref_count += 1;
 		try {
-			await sync_item.mutex
-				.acquire()
-				.then(async () => {
-					sync_item.data = await body()
-	
-					sync_item.mutex.cancel()
-					sync_item.mutex.release()
-				})
-				.catch(e => {
-					if (e === E_CANCELED) {
-						/*pass*/
-					} else {
-						throw e
-					}
-				})
-			;
-
+			await sync_item.mutex.acquire().then(async () => {
+				try {
+					sync_item.data = await body();
+				} finally {
+					sync_item.mutex.cancel();
+					sync_item.mutex.release();
+				}
+			}).catch((e: any) => {
+				if (e === E_CANCELED) {
+					// Expected: another caller already loaded the data
+				} else {
+					throw e;
+				}
+			});
 		} finally {
-			sync_item.ref_count -= 1
+			sync_item.ref_count -= 1;
 			if (sync_item.ref_count === 0) {
-				delete this.syncs[key]
+				delete this.syncs[key];
 			}
 		}
-		
-		
-		return sync_item.data
+		return sync_item.data;
 	}
 }
 class SyncCacheItem {
@@ -1708,11 +1707,26 @@ class BollsLifeBibleAPI extends BibleAPI {
 			}
 
 			return texts
-		} catch (e) {
+		} catch (e: any) {
 			if (e instanceof Error && e.message.startsWith("No book exists by name")) {
 				return [];
 			}
-			throw e;
+			// Fallback to rkeplin API with ESV
+			console.log("MyBible: bolls.life unreachable, falling back to rkeplin API (ESV)");
+			try {
+				let fallback_data = JSON.parse(await httpGet(
+					"https://bible-go-api.rkeplin.com/v1/books/" + String(book_id)
+					+ "/chapters/" + String(chapter) + "?translation=esv"
+				));
+				let texts: Record<number, string> = {};
+				for (const entry of fallback_data) {
+					texts[entry["verseId"]] = String(entry["verse"]);
+				}
+				return texts;
+			} catch (e2) {
+				console.log("MyBible: rkeplin API also failed:", e2);
+				return {};
+			}
 		}
 	}
 
@@ -1784,20 +1798,29 @@ class BollsLifeBibleAPI extends BibleAPI {
 
 	async _get_translations(): Promise<Translations> {
 		if (Object.keys(this.translations).length === 0) {
-			let list = JSON.parse(await httpGet(
-				"https://bolls.life/static/bolls/app/views/languages.json"
-			));
-			for (let language of list) {
-				for (let item of language["translations"]) {
-					if (item["short_name"] in this.translations) {
-						throw new Error("Translation already added to map");
+			try {
+				let list = JSON.parse(await httpGet(
+					"https://bolls.life/static/bolls/app/views/languages.json"
+				));
+				for (let language of list) {
+					for (let item of language["translations"]) {
+						if (item["short_name"] in this.translations) {
+							throw new Error("Translation already added to map");
+						}
+						this.translations[item["short_name"]] = {
+							abbreviated_name: item["short_name"],
+							display_name: item["full_name"],
+							language: language["language"],
+						};
 					}
-					this.translations[item["short_name"]] = {
-						abbreviated_name: item["short_name"],
-						display_name: item["full_name"],
-						language: language["language"],
-					};
 				}
+			} catch (e) {
+				console.log("MyBible: Could not fetch translations list, using offline defaults");
+				this.translations["ESV"] = {
+					abbreviated_name: "ESV",
+					display_name: "English Standard Version",
+					language: "English",
+				};
 			}
 		}
 		return this.translations;
@@ -1829,19 +1852,30 @@ class BollsLifeBibleAPI extends BibleAPI {
 	}
 
 	async generate_translation_map(translation: string) {
-		let map: Array<Record<string, any>> = await requestUrl(
-			"https://bolls.life/get-books/{0}/".format(translation)
-		).json;
-		let book_data: Record<BookId, BookData> = [];
-		for (let item of map) {
-			let chapter_list = [...Array(item["chapters"]).keys()].map(x => x+1)
-			book_data[item["bookid"]] = new BookData(
-				item["bookid"],
-				item["name"],
-				chapter_list,
-			);
+		try {
+			let map: Array<Record<string, any>> = await requestUrl(
+				"https://bolls.life/get-books/{0}/".format(translation)
+			).json;
+			let book_data: Record<BookId, BookData> = [];
+			for (let item of map) {
+				let chapter_list = [...Array(item["chapters"]).keys()].map((x: number) => x + 1);
+				book_data[item["bookid"]] = new BookData(
+					item["bookid"],
+					item["name"],
+					chapter_list,
+				);
+			}
+			this.translation_maps[translation] = book_data;
+		} catch (e) {
+			console.log("MyBible: bolls.life book list unreachable, using offline book data");
+			let book_data: Record<BookId, BookData> = [];
+			for (const [bid, info] of Object.entries(OFFLINE_BOOK_DATA)) {
+				let id = Number(bid);
+				let chapter_list = [...Array(info.chapters).keys()].map((x: number) => x + 1);
+				book_data[id] = new BookData(id, info.name, chapter_list);
+			}
+			this.translation_maps[translation] = book_data;
 		}
-		this.translation_maps[translation] = book_data;
 	}
 
 	async id_to_book(translation: string, book_id: number): Promise<string> {
@@ -3265,6 +3299,75 @@ export const BOOK_ID_TO_NAME: Record<BookId, string> = {
 	83: "Prayer of Manasseh",
 	88: "Azariah", // TODO: Fill in this jump in number
 }
+
+export const OFFLINE_BOOK_DATA: Record<number, {name: string, chapters: number}> = {
+	1: {name: "Genesis", chapters: 50},
+	2: {name: "Exodus", chapters: 40},
+	3: {name: "Leviticus", chapters: 27},
+	4: {name: "Numbers", chapters: 36},
+	5: {name: "Deuteronomy", chapters: 34},
+	6: {name: "Joshua", chapters: 24},
+	7: {name: "Judges", chapters: 21},
+	8: {name: "Ruth", chapters: 4},
+	9: {name: "1 Samuel", chapters: 31},
+	10: {name: "2 Samuel", chapters: 24},
+	11: {name: "1 Kings", chapters: 22},
+	12: {name: "2 Kings", chapters: 25},
+	13: {name: "1 Chronicles", chapters: 29},
+	14: {name: "2 Chronicles", chapters: 36},
+	15: {name: "Ezra", chapters: 10},
+	16: {name: "Nehemiah", chapters: 13},
+	17: {name: "Esther", chapters: 10},
+	18: {name: "Job", chapters: 42},
+	19: {name: "Psalms", chapters: 150},
+	20: {name: "Proverbs", chapters: 31},
+	21: {name: "Ecclesiastes", chapters: 12},
+	22: {name: "Song of Solomon", chapters: 8},
+	23: {name: "Isaiah", chapters: 66},
+	24: {name: "Jeremiah", chapters: 52},
+	25: {name: "Lamentations", chapters: 5},
+	26: {name: "Ezekiel", chapters: 48},
+	27: {name: "Daniel", chapters: 12},
+	28: {name: "Hosea", chapters: 14},
+	29: {name: "Joel", chapters: 3},
+	30: {name: "Amos", chapters: 9},
+	31: {name: "Obadiah", chapters: 1},
+	32: {name: "Jonah", chapters: 4},
+	33: {name: "Micah", chapters: 7},
+	34: {name: "Nahum", chapters: 3},
+	35: {name: "Habakkuk", chapters: 3},
+	36: {name: "Zephaniah", chapters: 3},
+	37: {name: "Haggai", chapters: 2},
+	38: {name: "Zechariah", chapters: 14},
+	39: {name: "Malachi", chapters: 4},
+	40: {name: "Matthew", chapters: 28},
+	41: {name: "Mark", chapters: 16},
+	42: {name: "Luke", chapters: 24},
+	43: {name: "John", chapters: 21},
+	44: {name: "Acts", chapters: 28},
+	45: {name: "Romans", chapters: 16},
+	46: {name: "1 Corinthians", chapters: 16},
+	47: {name: "2 Corinthians", chapters: 13},
+	48: {name: "Galatians", chapters: 6},
+	49: {name: "Ephesians", chapters: 6},
+	50: {name: "Philippians", chapters: 4},
+	51: {name: "Colossians", chapters: 4},
+	52: {name: "1 Thessalonians", chapters: 5},
+	53: {name: "2 Thessalonians", chapters: 3},
+	54: {name: "1 Timothy", chapters: 6},
+	55: {name: "2 Timothy", chapters: 4},
+	56: {name: "Titus", chapters: 3},
+	57: {name: "Philemon", chapters: 1},
+	58: {name: "Hebrews", chapters: 13},
+	59: {name: "James", chapters: 5},
+	60: {name: "1 Peter", chapters: 5},
+	61: {name: "2 Peter", chapters: 3},
+	62: {name: "1 John", chapters: 5},
+	63: {name: "2 John", chapters: 1},
+	64: {name: "3 John", chapters: 1},
+	65: {name: "Jude", chapters: 1},
+	66: {name: "Revelation", chapters: 22},
+};
 
 /// Maps book IDs to their hebraic ordering.
 /// Absent books retain the order according to their IDs.

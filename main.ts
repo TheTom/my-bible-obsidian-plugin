@@ -23,7 +23,6 @@ const SELECTED_TRANSLATION_OPTION_KEY = "default"
 enum BookNameStyle { Display, Abbreviated, Full }
 
 const BOLLS_LIFE_BASE = "https://bolls.life";
-const RKEPLIN_BASE = "https://bible-go-api.rkeplin.com/v1";
 
 // Remember to rename these classes and interfaces!
 
@@ -85,33 +84,13 @@ class MyBibleSettings {
 	_built_translation: string;
 	_last_opened_version: Version|undefined
 	_plugin:MyBible
-	_validation_id: number = 0
 
 	constructor() {}
 
 	async set_translation(val: string) {
-		// Set translation immediately to avoid blocking plugin load
+		// Offline-first: set immediately, no network validation needed.
+		// Local chapter files in .chapters/ are the source of truth.
 		this.translation = val;
-		if (val === SELECTED_TRANSLATION_OPTION_KEY) {
-			return;
-		}
-		// Guard against rapid successive calls — only the latest wins
-		const my_id = ++this._validation_id;
-		// Validate in background with timeout — don't block
-		(async () => {
-			try {
-				let translations = await Promise.race([
-					this._plugin.bible_api.get_translations(),
-					new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), 5000))
-				]);
-				if (my_id !== this._validation_id) return; // Superseded by newer call
-				if (!(val in (translations as any))) {
-					this.translation = await this._plugin.bible_api.get_default_translation();
-				}
-			} catch (e) {
-				console.log("MyBible: Translation validation skipped (offline or timeout)");
-			}
-		})();
 	}
 
 	async setLastOpenedVersion(version:Version) {
@@ -1700,41 +1679,11 @@ class BollsLifeBibleAPI extends BibleAPI {
 		book_id: number,
 		chapter: number,
 	): Promise<ChapterData> {
-		// Fetch chapter from the web
-		try {
-			let verse_data_list = JSON.parse(await httpGet(
-				BOLLS_LIFE_BASE + "/get-chapter/{0}/{1}/{2}/"
-					.format(translation, String(book_id), String(chapter))
-			));
-
-			let texts:ChapterData = {}
-			for (const data of verse_data_list) {
-				let verse = data["verse"]
-				texts[verse] = String(data["text"])
-			}
-
-			return texts
-		} catch (e: any) {
-			if (e instanceof Error && e.message.startsWith("No book exists by name")) {
-				return [];
-			}
-			// Fallback to rkeplin API with ESV
-			console.log("MyBible: bolls.life unreachable, falling back to rkeplin API (ESV)");
-			try {
-				let fallback_data = JSON.parse(await httpGet(
-					RKEPLIN_BASE + "/books/" + String(book_id)
-					+ "/chapters/" + String(chapter) + "?translation=esv"
-				));
-				let texts: Record<number, string> = {};
-				for (const entry of fallback_data) {
-					texts[entry["verseId"]] = String(entry["verse"]);
-				}
-				return texts;
-			} catch (e2) {
-				console.log("MyBible: rkeplin API also failed:", e2);
-				return {};
-			}
-		}
+		// Offline-only: chapter files should already exist in .chapters/
+		// This method is only called when local files are missing (get_chapter
+		// checks .chapters/ and .mybiblecache/ first). Return empty if not found.
+		console.log("MyBible: Chapter not found locally — " + translation + " " + book_id + ":" + chapter);
+		return {};
 	}
 
 	async _get_translation(translation: string): Promise<TranslationData> {
@@ -1804,42 +1753,23 @@ class BollsLifeBibleAPI extends BibleAPI {
 	}
 
 	async _get_translations(): Promise<Translations> {
+		// Offline-first: use local translation data, no network call
 		if (Object.keys(this.translations).length === 0) {
-			try {
-				let list = JSON.parse(await httpGet(
-					BOLLS_LIFE_BASE + "/static/bolls/app/views/languages.json"
-				));
-				for (let language of list) {
-					for (let item of language["translations"]) {
-						if (item["short_name"] in this.translations) {
-							throw new Error("Translation already added to map");
-						}
-						this.translations[item["short_name"]] = {
-							abbreviated_name: item["short_name"],
-							display_name: item["full_name"],
-							language: language["language"],
-						};
-					}
-				}
-			} catch (e) {
-				console.log("MyBible: Could not fetch translations list, using offline defaults");
-				this.translations["ESV"] = {
-					abbreviated_name: "ESV",
-					display_name: "English Standard Version",
-					language: "English",
-				};
-			}
+			this.translations["ESV"] = {
+				abbreviated_name: "ESV",
+				display_name: "English Standard Version",
+				language: "English",
+			};
 		}
 		return this.translations;
 	}
 
 	async _get_verse_count(translation:string): Promise<VerseCounts> {
-		let json = JSON.parse(await httpGet(
-			BOLLS_LIFE_BASE + "/get-verse-counts/{0}/".format(translation)
-		));
+		// Offline-first: return empty counts. Verse counts are only used
+		// during Bible build, which reads translation_texts directly anyway.
 		let counts = new VerseCounts();
-		counts.books = json;
-		return counts
+		counts.books = {} as any;
+		return counts;
 	}
 
 	async book_to_id(translation: string, book: string): Promise<number> {
@@ -1859,17 +1789,10 @@ class BollsLifeBibleAPI extends BibleAPI {
 	}
 
 	async generate_translation_map(translation: string) {
-		let entries: Array<{bookid: number, name: string, chapters: number}>;
-		try {
-			entries = await requestUrl(
-				BOLLS_LIFE_BASE + "/get-books/{0}/".format(translation)
-			).json;
-		} catch (e) {
-			console.log("MyBible: bolls.life book list unreachable, using offline book data");
-			entries = Object.entries(OFFLINE_BOOK_DATA)
-				.filter(([_, info]) => info.chapters > 0)
-				.map(([id, info]) => ({bookid: Number(id), name: info.name, chapters: info.chapters}));
-		}
+		// Offline-first: use local book data, no network call
+		let entries = Object.entries(OFFLINE_BOOK_DATA)
+			.filter(([_, info]) => info.chapters > 0)
+			.map(([id, info]) => ({bookid: Number(id), name: info.name, chapters: info.chapters}));
 		let book_data: Record<BookId, BookData> = [];
 		for (let item of entries) {
 			let chapter_list = [...Array(item.chapters).keys()].map((x: number) => x + 1);

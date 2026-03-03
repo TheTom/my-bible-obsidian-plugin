@@ -8,7 +8,6 @@ import {
 	FuzzySuggestModal,
 	TFile,
 	normalizePath,
-	requestUrl,
 	MarkdownRenderer,
 } from 'obsidian'
 
@@ -22,7 +21,6 @@ const SELECTED_TRANSLATION_OPTION = "<Selected reading translation, {0}>"
 const SELECTED_TRANSLATION_OPTION_KEY = "default"
 enum BookNameStyle { Display, Abbreviated, Full }
 
-const BOLLS_LIFE_BASE = "https://bolls.life";
 
 // Remember to rename these classes and interfaces!
 
@@ -158,18 +156,6 @@ export function getPlugin():MyBible {
 	return MyBible.plugin
 }
 
-export function httpGet(theUrl: string): Promise<string> {
-	try {
-		return new Promise(async (ok, err) => {
-			ok(await requestUrl(theUrl).text);
-		});
-	} catch (e) {
-		let err = new Error(e.message)
-		err.name = "NetworkError:"
-		err.stack = e.stack
-		throw err
-	}
-}
 
 export function is_alpha(string: string): boolean {
 	for (let char_str of string) {
@@ -275,7 +261,7 @@ export default class MyBible extends Plugin {
 		globalThis["mb"] = mb
 
 		this.legacyParser = new legacy.VerseParser()
-		this.bible_api = new BollsLifeBibleAPI();
+		this.bible_api = new OfflineBibleAPI();
 		this.bible_api.plugin = this;
 
 		await this.loadSettings()
@@ -1667,7 +1653,7 @@ interface Translation {
 	language: string,
 }
 
-class BollsLifeBibleAPI extends BibleAPI {
+class OfflineBibleAPI extends BibleAPI {
 	plugin: MyBible
 	translations: Translations = {}
 	translation_maps: Record<string, Record<BookId, BookData>> = {}
@@ -1687,48 +1673,23 @@ class BollsLifeBibleAPI extends BibleAPI {
 	}
 
 	async _get_translation(translation: string): Promise<TranslationData> {
-		let verses = JSON.parse(
-			await httpGet(
-				BOLLS_LIFE_BASE + "/static/translations/{0}.json".format(translation)
-			)
-		);
-
+		// Offline: build TranslationData from local .chapters/ files
 		let bible: TranslationData = {
 			translation: translation,
 			books: {},
 		};
-
-		await new Promise(async (ok, err) => {
-			try {
-				let i = 0;
-				let curr_book_id = -1;
-				let curr_chapter = -1;
-				for (const data of verses) {
-					let verse_text = String(data["text"])
-
-					let verse = data["verse"]
-	
-					curr_book_id = data["book"]
-					curr_chapter = data["chapter"]
-	
-					if (!(curr_book_id in bible.books)) {
-						bible.books[curr_book_id] = []	
-					}
-					if (!(curr_chapter in bible.books[curr_book_id])) {
-						bible.books[curr_book_id][curr_chapter] = {}
-					}
-	
-					bible.books[curr_book_id][curr_chapter][verse] = verse_text
-					i += 1;
+		for (const [bid, info] of Object.entries(OFFLINE_BOOK_DATA)) {
+			let book_id = Number(bid);
+			if (info.chapters === 0) continue;
+			for (let ch = 1; ch <= info.chapters; ch++) {
+				let chapter_data = await this.get_chapter(translation, book_id, ch);
+				if (Object.keys(chapter_data).length === 0) continue;
+				if (!(book_id in bible.books)) {
+					bible.books[book_id] = [];
 				}
-				ok(null);
-			} catch (e) {
-				err(e)
+				bible.books[book_id][ch] = chapter_data;
 			}
-		}).catch(e => {
-			throw e
-		})
-
+		}
 		return bible;
 	}
 
